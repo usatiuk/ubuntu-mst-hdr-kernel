@@ -1,0 +1,213 @@
+Origin: backport, https://patchwork.freedesktop.org/series/173155/
+From: Xiao Lu <xiaolu.xie@intel.com>
+Subject: [PATCH 5/5] drm/i915/dp_mst: Enable Adaptive-Sync on capable downstream sinks
+
+Adapt Xiao Lu v6. Check the downstream DPCD independently of DSC and
+apply the EDID range checks. Use the port AUX and normal DP helpers for
+checked read-modify-write on enable, disable and fastset transitions.
+Compute Adaptive-Sync packets only for an active, supporting stream.
+
+---
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -600,6 +600,8 @@
+ 		struct drm_dp_mst_port *port;
+ 		struct intel_dp *dp;
+ 		bool colorimetry_support;
++		bool msa_timing_par_ignore;
++		bool as_sdp_supported;
+ 	} mst;
+ 
+ 	struct {
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -2991,14 +2991,13 @@
+ 	vsc->content_type = DP_CONTENT_TYPE_NOT_DEFINED;
+ }
+ 
+-static void intel_dp_compute_as_sdp(struct intel_dp *intel_dp,
+-				    struct intel_crtc_state *crtc_state)
++void intel_dp_compute_as_sdp(struct intel_crtc_state *crtc_state, bool supported)
+ {
+ 	struct drm_dp_as_sdp *as_sdp = &crtc_state->infoframes.as_sdp;
+ 	const struct drm_display_mode *adjusted_mode =
+ 		&crtc_state->hw.adjusted_mode;
+ 
+-	if (!crtc_state->vrr.enable || !intel_dp->as_sdp_supported)
++	if (!crtc_state->vrr.enable || !supported)
+ 		return;
+ 
+ 	crtc_state->infoframes.enable |= intel_hdmi_infoframe_enable(DP_SDP_ADAPTIVE_SYNC);
+@@ -3496,7 +3495,7 @@
+ 		pipe_config->dp_m_n.data_m *= pipe_config->splitter.link_count;
+ 
+ 	intel_vrr_compute_config(pipe_config, conn_state);
+-	intel_dp_compute_as_sdp(intel_dp, pipe_config);
++	intel_dp_compute_as_sdp(pipe_config, intel_dp->as_sdp_supported);
+ 	intel_psr_compute_config(intel_dp, pipe_config, conn_state);
+ 	intel_alpm_lobf_compute_config(intel_dp, pipe_config, conn_state);
+ 	intel_dp_drrs_compute_config(connector, pipe_config, link_bpp_x16);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.h b/drivers/gpu/drm/i915/display/intel_dp.h
+--- a/drivers/gpu/drm/i915/display/intel_dp.h
++++ b/drivers/gpu/drm/i915/display/intel_dp.h
+@@ -80,6 +80,7 @@
+ 				struct drm_connector_state *conn_state,
+ 				const struct link_config_limits *limits,
+ 				int timeslots);
++void intel_dp_compute_as_sdp(struct intel_crtc_state *crtc_state, bool supported);
+ void intel_dp_compute_color_sdps(struct intel_dp *intel_dp,
+ 				 struct intel_crtc_state *crtc_state,
+ 				 const struct drm_connector_state *conn_state);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.c b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_link_training.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
+@@ -736,8 +736,10 @@
+ 	  * We need fastset support for setting the MSA ignore bit in DPCD,
+ 	  * especially on the first real commit when clearing the inherited flag.
+ 	  */
+-	intel_dp_link_training_set_mode(intel_dp,
+-					crtc_state->port_clock, crtc_state->vrr.in_range);
++	/* MST programs MSA ignore on each downstream sink, not the shared link. */
++	intel_dp_link_training_set_mode(intel_dp, crtc_state->port_clock,
++					!intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DP_MST) &&
++					crtc_state->vrr.in_range);
+ }
+ 
+ void intel_dp_link_training_set_bw(struct intel_dp *intel_dp,
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_mst.c b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_mst.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+@@ -697,6 +697,7 @@
+ 		return ret;
+ 
+ 	intel_vrr_compute_config(pipe_config, conn_state);
++	intel_dp_compute_as_sdp(pipe_config, connector->mst.as_sdp_supported);
+ 
+ 	intel_dp_audio_compute_config(encoder, pipe_config, conn_state);
+ 
+@@ -993,6 +994,28 @@
+ 	intel_dp_sink_disable_decompression(state, connector, old_crtc_state);
+ }
+ 
++static void mst_stream_set_msa_ignore(struct intel_connector *connector, bool enable)
++{
++	struct drm_dp_aux *aux = &connector->mst.port->aux;
++	u8 val;
++	ssize_t ret;
++
++	/* Preserve the other bits in the downstream sink's control byte. */
++	ret = drm_dp_dpcd_readb(aux, DP_DOWNSPREAD_CTRL, &val);
++	if (ret == 1) {
++		if (enable)
++			val |= DP_MSA_TIMING_PAR_IGNORE_EN;
++		else
++			val &= ~DP_MSA_TIMING_PAR_IGNORE_EN;
++
++		ret = drm_dp_dpcd_writeb(aux, DP_DOWNSPREAD_CTRL, val);
++	}
++	if (ret != 1)
++		drm_dbg_kms(aux->drm_dev, "[CONNECTOR:%d:%s] Failed to %s MSA ignore: %zd\n",
++			    connector->base.base.id, connector->base.name,
++			    str_enable_disable(enable), ret);
++}
++
+ static void mst_stream_post_disable(struct intel_atomic_state *state,
+ 				    struct intel_encoder *encoder,
+ 				    const struct intel_crtc_state *old_crtc_state,
+@@ -1060,6 +1083,9 @@
+ 			ilk_pfit_disable(old_pipe_crtc_state);
+ 	}
+ 
++	if (old_crtc_state->vrr.enable)
++		mst_stream_set_msa_ignore(connector, false);
++
+ 	/*
+ 	 * Power down mst path before disabling the port, otherwise we end
+ 	 * up getting interrupts from the sink upon detecting link loss.
+@@ -1181,6 +1207,9 @@
+ 
+ 	drm_dp_send_power_updown_phy(&intel_dp->mst.mgr, connector->mst.port, true);
+ 
++	if (pipe_config->vrr.enable)
++		mst_stream_set_msa_ignore(connector, true);
++
+ 	intel_dp_sink_enable_decompression(state, connector, pipe_config);
+ 
+ 	if (first_mst_stream) {
+@@ -1358,6 +1387,9 @@
+ 	drm_edid = drm_dp_mst_edid_read(&connector->base, &intel_dp->mst.mgr, connector->mst.port);
+ 
+ 	ret = intel_connector_update_modes(&connector->base, drm_edid);
++	if (connector->base.vrr_capable_property)
++		drm_connector_set_vrr_capable_property(&connector->base,
++						       intel_vrr_is_capable(connector));
+ 
+ 	drm_edid_free(drm_edid);
+ 
+@@ -1537,10 +1569,17 @@
+ 	/* The branch and the downstream sink can advertise different features. */
+ 	if (!connected || drm_dp_read_dpcd_caps(aux, dpcd) < 0) {
+ 		connector->mst.colorimetry_support = false;
++		connector->mst.msa_timing_par_ignore = false;
++		connector->mst.as_sdp_supported = false;
++		if (connector->base.vrr_capable_property)
++			drm_connector_set_vrr_capable_property(&connector->base, false);
+ 		return;
+ 	}
+ 
+ 	connector->mst.colorimetry_support = drm_dp_vsc_sdp_supported(aux, dpcd);
++	connector->mst.msa_timing_par_ignore = drm_dp_sink_can_do_video_without_timing_msa(dpcd);
++	connector->mst.as_sdp_supported = HAS_AS_SDP(to_intel_display(connector)) &&
++		drm_dp_as_sdp_supported(aux, dpcd);
+ }
+ 
+ static int
+@@ -1631,6 +1670,12 @@
+ 		intel_dp->attached_connector->base.colorspace_property;
+ 	if (connector->base.colorspace_property)
+ 		drm_connector_attach_colorspace_property(&connector->base);
++
++	connector->base.vrr_capable_property =
++		intel_dp->attached_connector->base.vrr_capable_property;
++	if (connector->base.vrr_capable_property)
++		drm_object_attach_property(&connector->base.base,
++					   connector->base.vrr_capable_property, 0);
+ 
+ 	if (intel_dp_has_gamut_metadata_dip(&dp_to_dig_port(intel_dp)->base))
+ 		drm_connector_attach_hdr_output_metadata_property(&connector->base);
+@@ -1788,6 +1833,14 @@
+ 				   const struct intel_crtc_state *crtc_state,
+ 				   const struct drm_connector_state *conn_state)
+ {
++	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
++	const struct intel_crtc_state *old_crtc_state =
++		intel_atomic_get_old_crtc_state(state, crtc);
++
++	if (old_crtc_state->vrr.enable != crtc_state->vrr.enable)
++		mst_stream_set_msa_ignore(to_intel_connector(conn_state->connector),
++					  crtc_state->vrr.enable);
++
+ 	intel_ddi_update_pipe(state, encoder, crtc_state, conn_state);
+ 	intel_ddi_set_dp_msa(crtc_state, conn_state);
+ 	intel_dp_set_infoframes(to_primary_encoder(encoder), true, crtc_state, conn_state);
+diff --git a/drivers/gpu/drm/i915/display/intel_vrr.c b/drivers/gpu/drm/i915/display/intel_vrr.c
+--- a/drivers/gpu/drm/i915/display/intel_vrr.c
++++ b/drivers/gpu/drm/i915/display/intel_vrr.c
+@@ -51,8 +51,12 @@
+ 			return false;
+ 		fallthrough;
+ 	case DRM_MODE_CONNECTOR_DisplayPort:
+-		if (connector->mst.dp)
+-			return false;
++		if (connector->mst.dp) {
++			if (!connector->mst.msa_timing_par_ignore)
++				return false;
++			break;
++		}
++
+ 		intel_dp = intel_attached_dp(connector);
+ 
+ 		if (!drm_dp_sink_can_do_video_without_timing_msa(intel_dp->dpcd))

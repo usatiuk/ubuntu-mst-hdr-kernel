@@ -31,6 +31,12 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' \
 RUN mkdir -p /work /tmp/mst-hdr-home \
     && chmod 1777 /work /tmp/mst-hdr-home
 
+# Additional Build-Depends-Arch of Ubuntu's linux-main-modules.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        dkms libmount-dev libnl-genl-3-dev libyaml-dev pkgconf wget \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV DEBIAN_FRONTEND=noninteractive
 ENV HOME=/tmp/mst-hdr-home
 WORKDIR /work

@@ -1,214 +1,147 @@
 # Building and maintaining the kernel
 
-Run these commands from the repository root. For PPA installation, see the
-[README](../README.md).
+Run commands from the repository root. See the [README](../README.md) for
+PPA installation and [patch notes](../patches/README.md) for upstream sources
+and limitations.
 
-## Design
+## Versioning
 
+The target is Ubuntu 26.04 (Resolute), amd64 `generic`. As of December 20,
+2026, `--latest` resolves to Ubuntu `7.0.0-48.48`. With packaging revision 4:
 
-The kernel keeps Ubuntu's `linux` source package and `generic` flavour. Only
-the ABI and Debian version change. For Ubuntu source `7.0.0-38.38` and
-packaging revision 2, the important outputs are:
+| Item | Version |
+| --- | --- |
+| Kernel and companion packages | `7.0.0-999.48+msthdr4` |
+| Kernel release (`uname -r`) | `7.0.0-999-generic` |
+| `linux-mst-hdr` meta-package | `7.0.0.999.48+msthdr4` |
 
-```text
-linux-image-unsigned-7.0.0-999-generic
-linux-modules-7.0.0-999-generic
-linux-headers-7.0.0-999
-linux-headers-7.0.0-999-generic
-linux-mst-hdr
-```
-
-`linux-mst-hdr` is a small meta-package. It lets a PPA move clients to a new
-base kernel release later without inventing a custom Ubuntu kernel flavour.
-
-`999` is an ABI number, not the patch revision. Changing only the ABI reuses
-Ubuntu's existing `generic` configuration, annotations, build rules, and
-package templates. A kernel release ending in `-mst-hdr` would require adding
-and maintaining a new Ubuntu flavour through all of those packaging layers,
-without improving isolation. The stable meta-package already carries the
-human-readable `mst-hdr` name.
-
-All source downloads and builds run in an Ubuntu 26.04 Docker container.
-Host APT source repositories are not modified. Rootless Docker is detected:
-container root is used because it maps to the invoking host user. With a
-rootful daemon, normal build steps run as the invoking UID/GID and root-owned
-source downloads are handed back to that UID/GID.
+`999` is the custom ABI. `.48` tracks the Ubuntu upload and `+msthdr4`
+identifies this backport revision. Using a different ABI, rather than a new
+flavour such as `intelmsthdr`, preserves Ubuntu's generic configuration,
+annotations, build rules and module packaging. It also keeps the custom
+image, headers and module directory separate from stock Ubuntu. **Updates
+within the same kernel base replace the previous custom kernel.** Keep a
+stock kernel for rollback.
 
 ## Prepare and build
 
-
-The first command builds a reusable container image with Ubuntu's kernel
-build dependencies:
-
 ```bash
 ./mst-hdr-kernel image
-```
-
-Prepare the Ubuntu source corresponding to the running kernel:
-
-```bash
-export DEBFULLNAME="Your Name"
-export DEBEMAIL="address-used-by-your-launchpad-key@example.com"
-
-./mst-hdr-kernel prepare --running
-```
-
-Alternative targets are:
-
-```bash
 ./mst-hdr-kernel prepare --latest
-./mst-hdr-kernel prepare --source-version 7.0.0-38.38
-./mst-hdr-kernel prepare --running --revision 2
-./mst-hdr-kernel prepare --running --refresh-source
-```
-
-The default packaging revision is 2 for the v6 backport. Preparation verifies
-the pinned patch checksum, downloads the exact Ubuntu
-source, applies the backport with fuzz disabled, creates the `999` changelog
-entry, removes the unsatisfiable dependency on Canonical's separately signed
-ZFS modules, and generates the meta-package. Downloaded Ubuntu source-package
-archives are cached by exact version under `.work/source-cache/`; subsequent
-preparations verify and reuse them. On a cache miss, the disposable container
-refreshes its APT indexes at runtime. Repository indexes are not baked into
-the image. `--refresh-source` discards only that version's cache and downloads
-it again. The extracted and patched source tree is always recreated from
-scratch.
-
-Build local binary packages:
-
-```bash
+./mst-hdr-kernel build-source  # optional, unsigned; do this before binary builds
 ./mst-hdr-kernel build-local
 ```
 
-This runs Canonical's full packaging route. With rootless Docker it invokes
-the rules as container root, which maps to the invoking host user. With
-rootful Docker it invokes the same rules through `fakeroot` as the host
-UID/GID:
+The builder image is reusable. The commands mount this checkout at
+`/workspace`; APT metadata, build dependencies and temporary header installs
+stay in Docker. With rootless Docker, container root maps to the invoking
+user. With a rootful daemon, build steps use the host UID/GID. No host APT
+configuration, signing, installation or upload is part of these commands.
+Refresh the image with `./mst-hdr-kernel image --refresh` if Ubuntu changes
+build dependencies.
 
-```text
-debian/rules clean
-debian/rules binary
-```
-
-The build is intentionally large. Allow at least 30 GiB of free space.
-Packages and checksums are collected under `dist/<version>/local/`.
-
-## Install and verify a local build
-
-
-After disabling Secure Boot in firmware:
+`prepare` without options targets the running kernel. To select a version,
+change the packaging revision or invalidate one cache entry:
 
 ```bash
-./mst-hdr-kernel install
-sudo reboot
+./mst-hdr-kernel prepare --running
+./mst-hdr-kernel prepare --source-version 7.0.0-48.48
+./mst-hdr-kernel prepare --latest --revision 5
+./mst-hdr-kernel prepare --latest --refresh-source
 ```
 
-After booting the custom kernel:
+Set `DEBFULLNAME` and `DEBEMAIL` before `prepare` for a source upload.
+`--latest` refreshes the container's APT indexes and selects the stable
+`linux-source` candidate. The same Ubuntu version of `linux-main-modules`
+must be published, and the versions of `zfs-dkms` and `v4l2loopback-dkms`
+named by its `debian/dkms-versions` must be available. The tool does not
+substitute modules from another ABI or silently drop dependencies.
+
+The signed APT indexes authenticate the downloads. Checksums protect the
+versioned cache under `.work/source-cache/` on reuse. Preparation recreates
+`.work/current/` with `source/` (kernel), `modules/` (Ubuntu companion rules)
+and `meta/`. It verifies and applies **all five patches**, including VRR. A
+failed or already-applied series requires review, not a fuzzy apply.
+
+### Companion modules
+
+The kernel's `linux-modules-7.0.0-999-generic` requires matching versions of:
+
+- `linux-main-modules-zfs-unsigned-7.0.0-999-generic` (`zfs` and `spl`)
+- `linux-main-modules-v4l2loopback-unsigned-7.0.0-999-generic`
+
+These are Ubuntu's unsigned binary targets, not the stock signed modules
+renamed or copied into another module directory. The companion source is
+named `linux-mst-hdr-main-modules` to avoid replacing Ubuntu's build interlock
+package. Only `generic amd64` and these two modules are selected. No stock
+HWE or generic module meta-packages are produced. The exact DKMS inputs are
+included in the companion source so Ubuntu's own `debian/rules` can build
+without downloading code. Its build dependency pins the **exact** custom
+headers, since the ABI is reused across uploads.
+
+`build-local` runs `debian/rules clean` and `debian/rules binary`, then builds
+the meta-package. In a separate offline Docker container it installs the
+just-built headers, runs the companion packaging and checks module vermagic.
+Allow at least 30 GiB free for the full build. Logs are in `.work/current/`;
+binary packages, checksums and manifest are in `dist/<version>/local/`.
+Use the installer below instead of installing every `.deb` in that directory;
+Ubuntu's build produces tools and build-only packages too.
+
+## Validation and optional installation
+
+Run the repository tests in the cached builder image:
 
 ```bash
-./mst-hdr-kernel verify
+docker run --rm -v "$PWD:/workspace:ro" -w /workspace \
+  mst-hdr-kernel-builder:ubuntu-26.04-modules tests/test-static.sh
 ```
 
-The automated checks confirm the custom ABI, active `i915` driver, connected
-Dell U2725QE, and obvious i915/DRM failures. Install `drm-info` for connector
-property inspection:
+Installation is a separate **host action**. After checking Secure Boot,
+keeping a stock kernel and making a recovery plan, run
+`./mst-hdr-kernel install` and reboot manually. The installer requires all seven packages.
+ZFS root boot and pool use have not been validated. On systems with ZFS root,
+verify the target initramfs and recovery path before attempting a boot.
 
-```bash
-sudo apt install drm-info
-```
+After boot, `./mst-hdr-kernel verify` checks the custom ABI, i915, Dell EDID
+and obvious DRM failures. For hardware acceptance:
 
-Hardware acceptance still requires:
+1. Check the Dell connector's `Colorspace`, `HDR_OUTPUT_METADATA`, `max bpc`
+   and `vrr_capable` properties. A property is not evidence of active use.
+2. Test 4K120 with both displays connected. Check actual pipe depth, DSC and
+   link allocation, then request 8 bpc and verify the lower limit is honored.
+3. Toggle HDR and Adaptive Sync independently and together. Check refresh
+   variation under load and watch for link retraining, black screens or errors.
+4. Exercise hotplug and suspend/resume. Verify each sink retains its own
+   capabilities and the other display keeps its mode.
+5. Check `modinfo -F vermagic` for `zfs`, `spl` and `v4l2loopback` against
+   `uname -r`. Test virtual-camera operation and any ZFS use separately.
 
-1. Enable HDR for the Dell in GNOME Settings.
-2. Toggle HDR off and on to exercise the MST fastset path.
-3. Confirm both displays retain their native modes.
-4. Test dock hotplug and suspend/resume.
+## Source packages and updates
 
-## PPA-ready source packages
+`build-source` creates **three** source packages, unpacks them again and
+checks their contents. It collects them under `dist/<version>/source/`.
+The kernel references Ubuntu's existing `linux_7.0.0.orig.tar.gz`, which
+is not uploaded. The other two sources are native packages. Launchpad
+must build the kernel headers before the companion module build can run.
 
-
-Launchpad accepts signed source uploads, not locally built `.deb` files.
-Generate unsigned kernel and meta-package source artifacts entirely in Docker
-with `./mst-hdr-kernel build-source`. To sign them using an existing host GPG
-key, generate kernel and meta-package uploads with:
+Signing is optional and uses an existing **host** GPG key, never mounted into
+Docker. For a PPA upload, replace the unsigned `build-source` command with:
 
 ```bash
 ./mst-hdr-kernel build-source --sign-key YOUR_GPG_KEY_ID
 ```
 
-Signing is a separate optional host action; the private key is never mounted
-into the builder container. Unsigned artifacts are not accepted for Launchpad
-upload. Preparing or building packages never uploads them. The source packages
-are also unpacked again in a clean directory before being collected under
-`dist/<version>/source/`. The kernel
-upload references Ubuntu's existing `linux_7.0.0.orig.tar.gz` in the primary
-archive, so that 255 MB file is not uploaded to the PPA.
-
-Upload both `_source.changes` files explicitly:
+After reviewing the signed files, upload all three source changes explicitly:
 
 ```bash
-dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA \
-  dist/<version>/source/linux_<version>_source.changes
-
-dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA \
-  dist/<version>/source/linux-mst-hdr-meta_<version>_source.changes
+cd dist/7.0.0-999.48+msthdr4/source
+dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA linux_*_source.changes
+dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA linux-mst-hdr-main-modules_*_source.changes
+dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA linux-mst-hdr-meta_*_source.changes
 ```
 
-Launchpad will initially hold the meta-package in dependency-wait state until
-the kernel binaries are published. It then builds automatically.
-
-No Launchpad account, PPA, upload destination, or GitHub automation is
-created by this repository.
-
-The public PPA is <https://launchpad.net/~usatiuk/+archive/ubuntu/linux-mst-hdr>.
-Its description is maintained in [meta/ppa-description.txt](../meta/ppa-description.txt).
-
-## Updating
-
-Ubuntu's current Resolute generic package checked on October 17, 2026 is
-`7.0.0-38.38`. The corresponding patched package version with `--revision 2` is
-`7.0.0-999.38+msthdr2`:
-
-- `7.0.0` is the kernel base version.
-- `999` is the reserved custom ABI.
-- `.38` tracks the Ubuntu upload revision.
-- `+msthdr2` identifies revision 2 of this backport and packaging.
-
-For a later Ubuntu update, prepare the new source and build/upload both source
-packages. `--latest` refreshes APT metadata inside a disposable Docker container;
-it does not use or update the host APT indexes:
-
-```bash
-./mst-hdr-kernel prepare --latest
-./mst-hdr-kernel build-source --sign-key YOUR_GPG_KEY_ID
-
-dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA \
-  dist/<version>/source/linux_<version>_source.changes
-dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA \
-  dist/<version>/source/linux-mst-hdr-meta_<version>_source.changes
-```
-
-`prepare` always applies and checksum-verifies the MST-HDR patch. A cache miss
-refreshes APT metadata and downloads the new exact Ubuntu source inside a
-disposable container; the reusable builder image is not rebuilt. Once
-Launchpad publishes both builds, machines with the PPA and `linux-mst-hdr`
-installed receive the new custom kernel through the normal `apt upgrade`
-path. The stock `linux-generic-hwe-26.04` meta-package continues updating
-independently.
-
-For local testing before uploading, run `build-local` after `prepare`.
-Use an unused `--revision N` (revision 3 has already been uploaded) when changing the backport or packaging
-without changing Ubuntu's source version. If the patch no longer applies,
-preparation stops without fuzzing it into place. A reverse-applying patch is
-reported separately because it may mean Ubuntu already contains the feature.
-
-Refresh the container after Ubuntu changes kernel build dependencies:
-
-```bash
-./mst-hdr-kernel image --refresh
-```
-
-## Patch provenance
-
-See [patches/README.md](../patches/README.md) for upstream sources, checksums
-and Ubuntu adaptations.
+For subsequent updates use `prepare --latest`, then rebuild and review all
+three sources. Use an unused `--revision N` when changing packaging or
+patches without changing the Ubuntu source. Never upload two builds with
+the same Debian version. The [public PPA](https://launchpad.net/~usatiuk/+archive/ubuntu/linux-mst-hdr)
+description is maintained in [meta/ppa-description.txt](../meta/ppa-description.txt).

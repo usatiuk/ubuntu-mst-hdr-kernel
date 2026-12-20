@@ -1,0 +1,96 @@
+Origin: backport, https://patchwork.freedesktop.org/series/169209/
+From: Gil Dekel <gildekel@google.com>
+Subject: [PATCH 1/5] drm/i915/dp_mst: Probe colorimetry per downstream sink
+
+Adapt Gil Dekel v3 1/2 to Ubuntu's shared DPRX feature read. Leave SST
+and eDP probing alone and use the DP helper on the virtual AUX channel.
+Do not delegate colorimetry via MSA if the sink cannot receive VSC.
+
+---
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -599,6 +599,7 @@
+ 	struct {
+ 		struct drm_dp_mst_port *port;
+ 		struct intel_dp *dp;
++		bool colorimetry_support;
+ 	} mst;
+ 
+ 	struct {
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3027,9 +3027,10 @@
+ 				     struct intel_crtc_state *crtc_state,
+ 				     const struct drm_connector_state *conn_state)
+ {
++	struct intel_connector *connector = to_intel_connector(conn_state->connector);
+ 	struct drm_dp_vsc_sdp *vsc;
+ 
+-	if ((!intel_dp->colorimetry_support ||
++	if (((!connector->mst.dp && !intel_dp->colorimetry_support) ||
+ 	     !intel_dp_needs_vsc_sdp(crtc_state, conn_state)) &&
+ 	    !crtc_state->has_psr)
+ 		return;
+@@ -4887,6 +4888,12 @@
+ intel_dp_needs_vsc_sdp(const struct intel_crtc_state *crtc_state,
+ 		       const struct drm_connector_state *conn_state)
+ {
++	struct intel_connector *connector = to_intel_connector(conn_state->connector);
++
++	/* Keep the MSA colorimetry flag in sync with the transmitted SDP. */
++	if (connector->mst.dp && !connector->mst.colorimetry_support)
++		return false;
++
+ 	/*
+ 	 * As per DP 1.4a spec section 2.2.4.3 [MSA Field for Indication
+ 	 * of Color Encoding Format and Content Color Gamut], in order to
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_mst.c b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_mst.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+@@ -1530,6 +1530,20 @@
+ 	return &intel_dp->mst.stream_encoders[crtc->pipe]->base.base;
+ }
+ 
++static void mst_connector_read_caps(struct intel_connector *connector, bool connected)
++{
++	struct drm_dp_aux *aux = &connector->mst.port->aux;
++	u8 dpcd[DP_RECEIVER_CAP_SIZE];
++
++	/* The branch and the downstream sink can advertise different features. */
++	if (!connected || drm_dp_read_dpcd_caps(aux, dpcd) < 0) {
++		connector->mst.colorimetry_support = false;
++		return;
++	}
++
++	connector->mst.colorimetry_support = drm_dp_vsc_sdp_supported(aux, dpcd);
++}
++
+ static int
+ mst_connector_detect_ctx(struct drm_connector *_connector,
+ 			 struct drm_modeset_acquire_ctx *ctx, bool force)
+@@ -1537,6 +1551,7 @@
+ 	struct intel_connector *connector = to_intel_connector(_connector);
+ 	struct intel_display *display = to_intel_display(connector);
+ 	struct intel_dp *intel_dp = connector->mst.dp;
++	int status;
+ 
+ 	if (!intel_display_device_enabled(display))
+ 		return connector_status_disconnected;
+@@ -1549,8 +1564,12 @@
+ 
+ 	intel_dp_flush_connector_commits(connector);
+ 
+-	return drm_dp_mst_detect_port(&connector->base, ctx, &intel_dp->mst.mgr,
+-				      connector->mst.port);
++	status = drm_dp_mst_detect_port(&connector->base, ctx, &intel_dp->mst.mgr,
++					connector->mst.port);
++	if (status >= 0)
++		mst_connector_read_caps(connector, status == connector_status_connected);
++
++	return status;
+ }
+ 
+ static const struct drm_connector_helper_funcs mst_connector_helper_funcs = {

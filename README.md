@@ -4,9 +4,11 @@ Experimental Ubuntu 26.04 **amd64** kernel adding Intel HDR and VRR over
 DisplayPort MST, including 10-bit color where hardware and bandwidth allow.
 Installs alongside the stock Ubuntu kernel.
 
-**Before installing:** disable Secure Boot, keep a stock kernel for rollback,
-and do not use this kernel if you need ZFS. It is unsigned and provides no ZFS
-modules.
+**Before installing:** this kernel is unsigned. Secure Boot must be disabled.
+Keep a stock kernel for rollback. Builds from `7.0.0-999.48+msthdr4` include
+matching unsigned ZFS and v4l2loopback modules. Older PPA builds may lack
+them; check the package dependencies before upgrading. Booting from ZFS
+has not been tested.
 
 ## Install
 

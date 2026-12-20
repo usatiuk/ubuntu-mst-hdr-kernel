@@ -2,6 +2,7 @@
 """Exercise package workflows with fake APT, dpkg and build commands."""
 
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -23,6 +24,21 @@ class Workflows(unittest.TestCase):
             ["bash", "-c", 'source "$1"\n' + script, "test", str(self.library)],
             text=True, capture_output=True,
         )
+
+    def test_patch_series_rejects_missing_or_modified_vrr(self):
+        patches = self.root / "patches"
+        shutil.copytree(TOOL.parent / "patches", patches)
+        result = self.run_shell("verify_patch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        vrr = patches / "05-mst-vrr.patch"
+        vrr.write_text(vrr.read_text().replace("DP_DOWNSPREAD_CTRL", "DP_UNKNOWN"))
+        result = self.run_shell("verify_patch")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("checksum mismatch", result.stderr)
+        vrr.unlink()
+        result = self.run_shell("verify_patch")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing backport", result.stderr)
 
     def remove(self, packages, apt_exit=0):
         (self.root / "packages").write_text(packages)
@@ -54,11 +70,17 @@ linux-tools-common\t7.0.0-999.38+msthdr2\tinstalled
     def test_remove_meta_and_headers(self):
         packages = """linux-mst-hdr\t7.0.0.999.38+msthdr2\tinstalled
 linux-headers-7.0.0-999-generic\t7.0.0-999.38+msthdr2\tunpacked
+linux-main-modules-zfs-unsigned-7.0.0-999-generic\t7.0.0-999.48+msthdr4\tinstalled
+linux-main-modules-v4l2loopback-unsigned-7.0.0-999-generic\t7.0.0-999.48+msthdr4\tinstalled
+linux-main-modules-zfs-7.0.0-48-generic\t7.0.0-48.48\tinstalled
+v4l2loopback-dkms\t0.15.3-1ubuntu2\tinstalled
 """
         result = self.remove(packages, apt_exit=42)
         self.assertEqual(result.returncode, 42)
         self.assertEqual((self.root / "apt-args").read_text().splitlines()[3:], [
             "linux-mst-hdr", "linux-headers-7.0.0-999-generic",
+            "linux-main-modules-zfs-unsigned-7.0.0-999-generic",
+            "linux-main-modules-v4l2loopback-unsigned-7.0.0-999-generic",
         ])
 
     def test_remove_nothing_is_a_noop(self):
@@ -79,12 +101,14 @@ linux-headers-7.0.0-999-generic\t7.0.0-999.38+msthdr2\tunpacked
         current = self.root / ".work/current"
         current.mkdir(parents=True, exist_ok=True)
         (current / "manifest.env").write_text(
-            "CUSTOM_VERSION=7.0.0-999.38+msthdr2\nKERNEL_RELEASE=7.0.0-999-generic\n"
+            "CUSTOM_VERSION=7.0.0-999.48+msthdr4\nKERNEL_RELEASE=7.0.0-999-generic\n"
         )
-        directory = self.root / "dist/7.0.0-999.38+msthdr2/local"
+        directory = self.root / "dist/7.0.0-999.48+msthdr4/local"
         directory.mkdir(parents=True, exist_ok=True)
         for package in ["linux-headers-7.0.0-999", "linux-headers-7.0.0-999-generic",
                         "linux-image-unsigned-7.0.0-999-generic",
+                        "linux-main-modules-zfs-unsigned-7.0.0-999-generic",
+                        "linux-main-modules-v4l2loopback-unsigned-7.0.0-999-generic",
                         "linux-modules-7.0.0-999-generic", "linux-mst-hdr"]:
             (directory / f"{package}_test.deb").touch()
         return directory
@@ -92,8 +116,6 @@ linux-headers-7.0.0-999-generic\t7.0.0-999.38+msthdr2\tunpacked
     def install(self, overrides=""):
         return self.run_shell('''
             mokutil() { printf 'SecureBoot disabled\\n'; }
-            findmnt() { return 1; }
-            lsmod() { :; }
             sudo() { printf '%s\\n' "$@" >"$ROOT_DIR/apt-args"; }
         ''' + overrides + "\ninstall_packages\n")
 
@@ -103,27 +125,56 @@ linux-headers-7.0.0-999-generic\t7.0.0-999.38+msthdr2\tunpacked
         self.assertEqual(result.returncode, 0, result.stderr)
         args = (self.root / "apt-args").read_text().splitlines()
         self.assertEqual(args[:3], ["apt-get", "install", "--"])
-        self.assertEqual(len(args[3:]), 5)
+        self.assertEqual(len(args[3:]), 7)
+        for module in ("zfs", "v4l2loopback"):
+            self.assertTrue(any(f"-{module}-unsigned-" in arg for arg in args))
 
     def test_missing_package_stops_before_apt(self):
-        directory = self.prepare_install()
-        next(directory.glob("linux-headers-7.0.0-999_test.deb")).unlink()
-        result = self.install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root / "apt-args").exists())
+        for pattern in ("linux-headers-7.0.0-999_test.deb", "*-zfs-*.deb",
+                        "*-v4l2loopback-*.deb"):
+            with self.subTest(pattern=pattern):
+                next(self.prepare_install().glob(pattern)).unlink()
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "apt-args").exists())
 
-    def test_secure_boot_and_zfs_still_block_installation(self):
+    def test_secure_boot_and_unknown_state_still_block_installation(self):
         self.prepare_install()
         for override in [
             "mokutil() { printf 'SecureBoot enabled\\n'; }",
-            "findmnt() { printf '/tank zfs\\n'; }",
-            "lsmod() { printf 'zfs 123 1\\n'; }",
-            "lsmod() { printf 'zfs 123 1\\n'; printf 'other 1 1\\n%.0s' {1..20000}; }",
+            "mokutil() { return 1; }",
         ]:
             with self.subTest(override=override):
                 result = self.install(override)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "apt-args").exists())
+
+    def test_unknown_module_dependency_is_not_dropped(self):
+        variables = self.root / ".work/current/source/debian.master/control.d/vars.generic"
+        variables.parent.mkdir(parents=True)
+        unexpected = 'depends="linux-main-modules-other-PKGVER-ABINUM-generic [amd64]"\n'
+        variables.write_text(unexpected)
+        result = self.run_shell("use_unsigned_module_dependencies")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("module dependencies changed", result.stderr)
+        self.assertEqual(variables.read_text(), unexpected)
+
+    def test_module_build_failure_stops_collection(self):
+        self.prepare_install()
+        result = self.run_shell('''
+            require_image() { :; }
+            docker_is_rootless() { return 0; }
+            docker_run() { :; }
+            docker() { printf '%s\\n' "$@" >"$ROOT_DIR/docker-args"; return 1; }
+            collect_local_artifacts() { touch "$ROOT_DIR/collected"; }
+            touch "$CURRENT_DIR/build-modules.log"
+            build_local
+        ''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("companion module build", result.stderr)
+        args = (self.root / "docker-args").read_text().splitlines()
+        self.assertEqual(args[:4], ["run", "--rm", "--network", "none"])
+        self.assertFalse((self.root / "collected").exists())
 
     def test_build_failures_stop_before_meta_and_collection(self):
         self.prepare_install()
@@ -157,6 +208,7 @@ touch "$TEST_ROOT/meta-built"
                     export FAIL_STEP=''' + step + '''
                     require_image() { :; }
                     docker_is_rootless() { return 0; }
+                    build_main_modules() { touch "$ROOT_DIR/modules-built"; }
                     docker_run() {
                         local -a args=("$@")
                         args[-1]="${args[-1]//\\/workspace/$ROOT_DIR}"
@@ -171,6 +223,7 @@ touch "$TEST_ROOT/meta-built"
                 self.assertFalse((self.root / "collected").exists())
                 self.assertFalse((self.root / "roundtrip-ran").exists())
                 self.assertFalse((self.root / "meta-built").exists())
+                self.assertFalse((self.root / "modules-built").exists())
 
 
 if __name__ == "__main__":

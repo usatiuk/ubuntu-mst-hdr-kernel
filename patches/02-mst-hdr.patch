@@ -1,0 +1,142 @@
+Origin: backport, https://patchwork.freedesktop.org/series/169209/
+From: Gil Dekel <gildekel@google.com>
+Subject: [PATCH 2/5] drm/i915/dp_mst: Send VSC and HDR metadata on MST streams
+
+Adapt Gil Dekel v3 2/2. Use the physical encoder for packet writes,
+including fastsets, and keep the stream encoder for normal DDI updates.
+Allow color-only fastsets on MST without PSR; keep depth, link, DSC and
+non-fastset hardware comparisons. Ubuntu already attaches max bpc.
+
+---
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display.c b/drivers/gpu/drm/i915/display/intel_display.c
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -5052,6 +5052,9 @@
+ 	struct intel_crtc *crtc = to_intel_crtc(pipe_config->uapi.crtc);
+ 	struct drm_printer p;
+ 	u32 exclude_infoframes = 0;
++	bool mst_color_fastset = fastset && !current_config->has_psr && !pipe_config->has_psr &&
++		intel_crtc_has_type(current_config, INTEL_OUTPUT_DP_MST) &&
++		intel_crtc_has_type(pipe_config, INTEL_OUTPUT_DP_MST);
+ 	bool ret = true;
+ 
+ 	if (fastset)
+@@ -5417,6 +5420,11 @@
+ 	if (current_config->vrr.enable || pipe_config->vrr.enable)
+ 		exclude_infoframes |= intel_hdmi_infoframe_enable(DP_SDP_ADAPTIVE_SYNC);
+ 
++	/* mst_stream_update_pipe() refreshes MSA and both color SDPs. */
++	if (mst_color_fastset)
++		exclude_infoframes |= intel_hdmi_infoframe_enable(DP_SDP_VSC) |
++			intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA);
++
+ 	PIPE_CONF_CHECK_X_WITH_MASK(infoframes.enable, ~exclude_infoframes);
+ 	PIPE_CONF_CHECK_X(infoframes.gcp);
+ 	PIPE_CONF_CHECK_INFOFRAME(avi);
+@@ -5426,7 +5434,8 @@
+ 		PIPE_CONF_CHECK_INFOFRAME(drm);
+ 		PIPE_CONF_CHECK_DP_AS_SDP(as_sdp);
+ 	}
+-	PIPE_CONF_CHECK_DP_VSC_SDP(vsc);
++	if (!mst_color_fastset)
++		PIPE_CONF_CHECK_DP_VSC_SDP(vsc);
+ 
+ 	PIPE_CONF_CHECK_X(sync_mode_slaves_mask);
+ 	PIPE_CONF_CHECK_I(master_transcoder);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3109,6 +3109,14 @@
+ 		intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA);
+ }
+ 
++void intel_dp_compute_color_sdps(struct intel_dp *intel_dp,
++				 struct intel_crtc_state *crtc_state,
++				 const struct drm_connector_state *conn_state)
++{
++	intel_dp_compute_vsc_sdp(intel_dp, crtc_state, conn_state);
++	intel_dp_compute_hdr_metadata_infoframe_sdp(intel_dp, crtc_state, conn_state);
++}
++
+ static bool can_enable_drrs(struct intel_connector *connector,
+ 			    const struct intel_crtc_state *pipe_config,
+ 			    const struct drm_display_mode *downclock_mode)
+@@ -3497,8 +3505,7 @@
+ 	intel_psr_compute_config(intel_dp, pipe_config, conn_state);
+ 	intel_alpm_lobf_compute_config(intel_dp, pipe_config, conn_state);
+ 	intel_dp_drrs_compute_config(connector, pipe_config, link_bpp_x16);
+-	intel_dp_compute_vsc_sdp(intel_dp, pipe_config, conn_state);
+-	intel_dp_compute_hdr_metadata_infoframe_sdp(intel_dp, pipe_config, conn_state);
++	intel_dp_compute_color_sdps(intel_dp, pipe_config, conn_state);
+ 
+ 	return intel_dp_tunnel_atomic_compute_stream_bw(state, intel_dp, connector,
+ 							pipe_config);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.h b/drivers/gpu/drm/i915/display/intel_dp.h
+--- a/drivers/gpu/drm/i915/display/intel_dp.h
++++ b/drivers/gpu/drm/i915/display/intel_dp.h
+@@ -80,6 +80,9 @@
+ 				struct drm_connector_state *conn_state,
+ 				const struct link_config_limits *limits,
+ 				int timeslots);
++void intel_dp_compute_color_sdps(struct intel_dp *intel_dp,
++				 struct intel_crtc_state *crtc_state,
++				 const struct drm_connector_state *conn_state);
+ void intel_dp_audio_compute_config(struct intel_encoder *encoder,
+ 				   struct intel_crtc_state *pipe_config,
+ 				   struct drm_connector_state *conn_state);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_mst.c b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_mst.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+@@ -706,6 +706,7 @@
+ 	intel_ddi_compute_min_voltage_level(pipe_config);
+ 
+ 	intel_psr_compute_config(intel_dp, pipe_config, conn_state);
++	intel_dp_compute_color_sdps(intel_dp, pipe_config, conn_state);
+ 
+ 	return intel_dp_tunnel_atomic_compute_stream_bw(state, intel_dp, connector,
+ 							pipe_config);
+@@ -1279,6 +1280,7 @@
+ 	enable_bs_jitter_was(pipe_config);
+ 
+ 	intel_ddi_enable_transcoder_func(encoder, pipe_config);
++	intel_dp_set_infoframes(primary_encoder, true, pipe_config, conn_state);
+ 
+ 	intel_vrr_transcoder_enable(pipe_config);
+ 
+@@ -1628,6 +1630,9 @@
+ 	if (connector->base.max_bpc_property)
+ 		drm_connector_attach_max_bpc_property(&connector->base, 6, 12);
+ 
++	if (intel_dp_has_gamut_metadata_dip(&dp_to_dig_port(intel_dp)->base))
++		drm_connector_attach_hdr_output_metadata_property(&connector->base);
++
+ 	return drm_connector_set_path_property(&connector->base, pathprop);
+ }
+ 
+@@ -1775,6 +1780,16 @@
+ 	.add_connector = mst_topology_add_connector,
+ 	.poll_hpd_irq = mst_topology_poll_hpd_irq,
+ };
++
++static void mst_stream_update_pipe(struct intel_atomic_state *state,
++				   struct intel_encoder *encoder,
++				   const struct intel_crtc_state *crtc_state,
++				   const struct drm_connector_state *conn_state)
++{
++	intel_ddi_update_pipe(state, encoder, crtc_state, conn_state);
++	intel_ddi_set_dp_msa(crtc_state, conn_state);
++	intel_dp_set_infoframes(to_primary_encoder(encoder), true, crtc_state, conn_state);
++}
+ 
+ /* Create a fake encoder for an individual MST stream */
+ static struct intel_dp_mst_encoder *
+@@ -1816,7 +1831,7 @@
+ 	encoder->disable = mst_stream_disable;
+ 	encoder->post_disable = mst_stream_post_disable;
+ 	encoder->post_pll_disable = mst_stream_post_pll_disable;
+-	encoder->update_pipe = intel_ddi_update_pipe;
++	encoder->update_pipe = mst_stream_update_pipe;
+ 	encoder->pre_pll_enable = mst_stream_pre_pll_enable;
+ 	encoder->pre_enable = mst_stream_pre_enable;
+ 	encoder->enable = mst_stream_enable;

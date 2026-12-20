@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-TOOL_VERSION="0.2.0"
+TOOL_VERSION="0.3.0"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORK_ROOT="${ROOT_DIR}/.work"
 SOURCE_CACHE_ROOT="${WORK_ROOT}/source-cache"
@@ -11,9 +11,15 @@ SOURCE_DIR="${CURRENT_DIR}/source"
 META_DIR="${CURRENT_DIR}/meta"
 MANIFEST="${CURRENT_DIR}/manifest.env"
 DIST_ROOT="${ROOT_DIR}/dist"
-PATCH_FILE="${ROOT_DIR}/patches/intel-mst-vrr-hdr-v6-ubuntu-7.0.patch"
-PATCH_SHA256_EXPECTED="8a8b9b40462337acfba9c4903b52c098757eb71a5e99fdaaa9afd9cf574056db"
-BUILDER_IMAGE="${MST_HDR_BUILDER_IMAGE:-mst-hdr-kernel-builder:ubuntu-26.04}"
+PATCH_FILES=(
+    "${ROOT_DIR}/patches/01-mst-colorimetry.patch"
+    "${ROOT_DIR}/patches/02-mst-hdr.patch"
+    "${ROOT_DIR}/patches/03-mst-colorspace.patch"
+    "${ROOT_DIR}/patches/04-mst-bpc.patch"
+    "${ROOT_DIR}/patches/05-mst-vrr.patch"
+)
+PATCH_SHA256_EXPECTED="61603158ad3caaf61bb5ca19f71e7400a347b7e77333df8ff86342cb7ff44ea4"
+BUILDER_IMAGE="${MST_HDR_BUILDER_IMAGE:-mst-hdr-kernel-builder:ubuntu-26.04-modules}"
 TARGET_SUITE="resolute"
 
 note() {
@@ -57,27 +63,29 @@ validate_revision() {
 }
 
 patch_sha256() {
-    sha256sum "$PATCH_FILE" | awk '{print $1}'
+    cat "${PATCH_FILES[@]}" | sha256sum | awk '{print $1}'
 }
 
 verify_patch() {
-    local actual expected_paths actual_paths
+    local actual expected_paths actual_paths file
 
-    [[ -f "$PATCH_FILE" ]] || die "missing backport: $PATCH_FILE"
+    for file in "${PATCH_FILES[@]}"; do
+        [[ -f "$file" ]] || die "missing backport: $file"
+    done
     actual="$(patch_sha256)"
     [[ "$actual" == "$PATCH_SHA256_EXPECTED" ]] ||
         die "backport checksum mismatch: expected $PATCH_SHA256_EXPECTED, got $actual"
 
-    expected_paths=$'drivers/gpu/drm/display/drm_dp_mst_topology.c\n'
-    expected_paths+=$'drivers/gpu/drm/i915/display/intel_ddi.c\n'
+    expected_paths=$'drivers/gpu/drm/i915/display/intel_display.c\n'
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_display_types.h\n'
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp.c\n'
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp.h\n'
+    expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp_link_training.c\n'
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp_mst.c\n'
     expected_paths+='drivers/gpu/drm/i915/display/intel_vrr.c'
     actual_paths="$(
-        sed -n 's#^+++ b/##p' "$PATCH_FILE" |
-            sort -u
+        sed -n -e 's#^+++ b/##p' -e 's#^--- a/##p' "${PATCH_FILES[@]}" |
+            LC_ALL=C sort -u
     )"
     [[ "$actual_paths" == "$expected_paths" ]] ||
         die "backport changes paths outside the reviewed DRM display set"
@@ -152,7 +160,7 @@ resolve_latest_source() {
     require_image >&2
     candidate="$(
         docker run --rm "$BUILDER_IMAGE" bash -Eeuo pipefail -c '
-            apt-get update >&2
+            apt-get -o APT::Update::Error-Mode=any update >&2
             apt-cache policy linux-source |
                 awk "/Candidate:/ { print \$2; exit }"
         '
@@ -230,7 +238,9 @@ write_manifest() {
         printf 'PATCH_SHA256=%q\n' "$patch_hash"
         printf 'PATCH_MESSAGE_ID=%q\n' "20260902051206.264215-1-xiaolu.xie@intel.com"
         printf 'COLORIMETRY_MESSAGE_ID=%q\n' "20260626214513.179943-2-gildekel@google.com"
-        printf 'EXTERNAL_ZFS_MODULES=%q\n' "omitted"
+        printf 'HDR_MESSAGE_ID=%q\n' "20260626214513.179943-3-gildekel@google.com"
+        printf 'EXTERNAL_ZFS_MODULES=%q\n' "unsigned"
+        printf 'EXTERNAL_V4L2LOOPBACK_MODULES=%q\n' "unsigned"
         printf 'PREPARED_AT=%q\n' "$prepared_at"
     } >"$MANIFEST"
 }
@@ -300,7 +310,7 @@ source_cache_key() {
 source_cache_is_valid() {
     local cache_dir="$1"
 
-    [[ -f "${cache_dir}/.complete" && -f "${cache_dir}/SHA256SUMS" ]] ||
+    [[ -f "${cache_dir}/.complete-with-modules" && -f "${cache_dir}/SHA256SUMS" ]] ||
         return 1
     (
         cd "$cache_dir"
@@ -339,33 +349,41 @@ populate_source_cache() {
             --workdir /workspace \
             "$BUILDER_IMAGE" \
             bash -Eeuo pipefail -c '
-                apt-get update
+                apt-get -o APT::Update::Error-Mode=any update
                 cd "$CACHE_PATH"
                 apt-get -o APT::Sandbox::User=root source \
-                    --download-only "linux=${TARGET_SOURCE_VERSION}"
+                    --download-only "linux=${TARGET_SOURCE_VERSION}" \
+                    "linux-main-modules=${TARGET_SOURCE_VERSION}"
+                # Fetch the exact source-only DKMS payloads named by Ubuntu,
+                # using authenticated APT indexes rather than build-time wget.
+                tar -xOf linux-main-modules_*.tar.xz linux-main-modules/debian/dkms-versions \
+                    >/tmp/dkms-versions
+                zfs=$(sed -n "s/^zfs-linux \\([^ ]*\\) .*/\\1/p" /tmp/dkms-versions)
+                loop=$(sed -n "s/^v4l2loopback \\([^ ]*\\) .*/\\1/p" /tmp/dkms-versions)
+                apt-get -o APT::Sandbox::User=root download \
+                    "zfs-dkms=${zfs:?}" "v4l2loopback-dkms=${loop:?}"
                 dsc_files=(linux_*.dsc)
                 if ((${#dsc_files[@]} != 1)); then
                     printf "expected one linux dsc, found %d\n" "${#dsc_files[@]}" >&2
                     exit 1
                 fi
                 if [[ "$DOCKER_ROOTLESS" != true ]]; then
-                    chown "$HOST_UID:$HOST_GID" linux_*
+                    chown "$HOST_UID:$HOST_GID" linux_* linux-main-modules_* *-dkms_*.deb
                 fi
             '
         (
             cd "$cache_dir"
-            find . -maxdepth 1 -type f -name 'linux_*' -print0 |
-                sort -z |
-                xargs -0 sha256sum >SHA256SUMS
+            sha256sum -- linux_* linux-main-modules_* *-dkms_*.deb >SHA256SUMS
         )
-        : >"${cache_dir}/.complete"
+        : >"${cache_dir}/.complete-with-modules"
     fi
 
     mapfile -d '' cached_files < <(
-        find "$cache_dir" -maxdepth 1 -type f -name 'linux_*' -print0 |
+        find "$cache_dir" -maxdepth 1 -type f \
+            \( -name 'linux_*' -o -name 'linux-main-modules_*' -o -name '*-dkms_*.deb' \) -print0 |
             sort -z
     )
-    ((${#cached_files[@]} >= 3)) ||
+    ((${#cached_files[@]} >= 7)) ||
         die "source cache is incomplete: $cache_dir"
     for cached_file in "${cached_files[@]}"; do
         ln "$cached_file" "${DOWNLOAD_DIR}/${cached_file##*/}"
@@ -382,8 +400,10 @@ unpack_cached_source() {
             printf "expected one cached linux dsc, found %d\n" "${#dsc_files[@]}" >&2
             exit 1
         fi
-        if ! dpkg-source -x "${dsc_files[0]}" ../source \
-            >../unpack.log 2>&1; then
+        if ! {
+            dpkg-source -x "${dsc_files[0]}" ../source &&
+            dpkg-source -x linux-main-modules_*.dsc ../modules
+        } >../unpack.log 2>&1; then
             tail -n 200 ../unpack.log >&2
             exit 1
         fi
@@ -391,43 +411,42 @@ unpack_cached_source() {
 }
 
 apply_backport() {
-    local reverse_result
-
     verify_patch
-    note "Checking backport with fuzz disabled"
-    if patch --directory "$SOURCE_DIR" --strip=1 --fuzz=0 --dry-run \
-        <"$PATCH_FILE" >/dev/null; then
-        patch --directory "$SOURCE_DIR" --strip=1 --fuzz=0 <"$PATCH_FILE"
-        return
-    fi
-
-    reverse_result=0
-    patch --directory "$SOURCE_DIR" --strip=1 --fuzz=0 --reverse --dry-run \
-        <"$PATCH_FILE" >/dev/null 2>&1 || reverse_result=$?
-    if [[ "$reverse_result" -eq 0 ]]; then
-        die "backport appears to be present already; inspect whether Ubuntu has upstreamed MST-HDR"
-    fi
-    die "backport does not apply cleanly; the Ubuntu update requires manual review"
+    note "Applying the complete MST HDR and VRR series without fuzz"
+    # One input lets git check dependent hunks together before writing anything.
+    # Do not let git discover the enclosing checkout and silently skip the paths.
+    # shellcheck disable=SC2016
+    docker_run bash -Eeuo pipefail -c '
+        cd /workspace/.work/current/source
+        export GIT_CEILING_DIRECTORIES=/workspace/.work/current
+        cat "$@" >/tmp/mst-hdr.patch
+        if git apply --reverse --check /tmp/mst-hdr.patch 2>/dev/null; then
+            echo "backport appears to be present already; review Ubuntu changes" >&2
+            exit 1
+        fi
+        git apply /tmp/mst-hdr.patch
+        git apply --reverse --check /tmp/mst-hdr.patch
+    ' apply "${PATCH_FILES[@]/#"$ROOT_DIR"/\/workspace}"
 }
 
-omit_external_zfs_dependency() {
+use_unsigned_module_dependencies() {
     local vars_file="${SOURCE_DIR}/debian.master/control.d/vars.generic"
-    local expected
+    local zfs v4l2
 
-    expected='depends="linux-main-modules-zfs-PKGVER-ABINUM-generic [amd64 arm64 ppc64el s390x]"'
+    zfs='linux-main-modules-zfs-PKGVER-ABINUM-generic [amd64 arm64 ppc64el s390x]'
+    v4l2='linux-main-modules-v4l2loopback-PKGVER-ABINUM-generic [amd64]'
     [[ -f "$vars_file" ]] || die "missing Ubuntu generic packaging variables"
-    grep -Fqx "$expected" "$vars_file" ||
-        die "Ubuntu generic ZFS dependency changed; review before building"
-    sed -i \
-        '\|^depends="linux-main-modules-zfs-PKGVER-ABINUM-generic \[amd64 arm64 ppc64el s390x\]"$|c\depends=""' \
+    [[ "$(grep '^depends=' "$vars_file")" == "depends=\"$zfs, $v4l2\"" ]] ||
+        die "Ubuntu generic module dependencies changed; review before building"
+    sed -i "/^depends=/s/-PKGVER-ABINUM-generic /-unsigned-PKGVER-ABINUM-generic (= $CUSTOM_VERSION) /g" \
         "$vars_file"
-    note "Omitting unavailable Canonical-signed ZFS companion modules"
+    note "Using matching unsigned Ubuntu ZFS and v4l2loopback packages"
 }
 
 prepare_source() {
     local mode="running"
     local explicit_version=""
-    local revision="2"
+    local revision="4"
     local refresh_source="false"
     local full_name email
 
@@ -467,7 +486,7 @@ prepare_source() {
     note "Custom version: $CUSTOM_VERSION"
     note "Kernel release: $KERNEL_RELEASE"
 
-    need_command patch
+    verify_patch
     need_command sha256sum
     safe_reset_dir "$CURRENT_DIR"
     mkdir -p "$DOWNLOAD_DIR"
@@ -479,7 +498,7 @@ prepare_source() {
 
     link_original_tarballs
     apply_backport
-    omit_external_zfs_dependency
+    use_unsigned_module_dependencies
 
     full_name="${DEBFULLNAME:-MST HDR Kernel Builder}"
     email="${DEBEMAIL:-mst-hdr-kernel@localhost}"
@@ -498,8 +517,28 @@ prepare_source() {
                 --newversion "$CUSTOM_VERSION" \
                 --distribution "$TARGET_SUITE" \
                 --force-distribution \
-                "Rebase Intel MST VRR/HDR v6 with 10-bpc and per-connector colorimetry; omit unavailable Canonical-signed ZFS companion modules."
+                "Backport Intel MST HDR, per-sink colorimetry, deep color and VRR (Gil Dekel v3 and Xiao Lu v6); use matching unsigned ZFS and v4l2loopback modules."
             cp debian.master/changelog debian/changelog
+
+            cd ../modules
+            dch --package linux-mst-hdr-main-modules --newversion "$CUSTOM_VERSION" \
+                --distribution "$TARGET_SUITE" --force-distribution \
+                "Build Ubuntu ZFS and v4l2loopback modules for the MST HDR kernel."
+            printf "build generic amd64\n" >debian/package.config
+            # Do not publish replacements for Ubuntu generic/HWE metapackages.
+            : >debian/variants
+            mkdir inputs
+            cp ../download/*-dkms_*.deb inputs/
+            sed -i -E "/^(zfs-linux|v4l2loopback) /!d; s|debpath=[^ ]*/|debpath=inputs/|" \
+                debian/dkms-versions
+            # ABI 999 is reused: build only against this upload of the headers.
+            sed -i "s/(>= /(= /g" debian/scripts/dkms-prerequisites.py
+            sed -i "s/contains the signed/contains the unsigned/;s/linux-@DKMS_NAME@-@KERNEL_FLAVOUR@ meta-package/linux-mst-hdr meta-package/" \
+                debian/scripts/control_craft.py
+            debian/rules debian/control
+            for name in zfs v4l2loopback; do
+                grep -q "^Package: linux-main-modules-$name-unsigned-" debian/control
+            done
         '
 
     write_manifest
@@ -524,6 +563,36 @@ collect_local_artifacts() {
     )
     cp "$MANIFEST" "$destination/build-manifest.env"
     note "Local packages: $destination"
+}
+
+build_main_modules() {
+    local uid=0 gid=0
+
+    if ! docker_is_rootless; then
+        uid="$(id -u)"
+        gid="$(id -g)"
+    fi
+    note "Building unsigned ZFS and v4l2loopback against the new headers"
+    # The Ubuntu DKMS rules discover installed headers. Install only these two
+    # packages in a fresh container, never in the host or reusable image.
+    # shellcheck disable=SC2016
+    docker run --rm --network none \
+        --volume "${ROOT_DIR}:/workspace" --workdir /workspace/.work/current \
+        "$BUILDER_IMAGE" bash -Eeuo pipefail -c '
+            release=$1 version=$2
+            exec >build-modules.log 2>&1
+            dpkg -i "linux-headers-${release%-generic}_${version}_all.deb" \
+                "linux-headers-${release}_${version}_amd64.deb"
+            cd modules
+            setpriv --reuid "$3" --regid "$4" --clear-groups dpkg-buildpackage -b -us -uc
+            for name in zfs v4l2loopback; do
+                file="debian/linux-main-modules-${name}-unsigned-${release}/usr/lib/modules/${release}/ubuntu/dkms/${name}/${name}.ko.zst"
+                [[ "$(modinfo -F vermagic "$file")" == "$release "* ]]
+            done
+        ' modules "$KERNEL_RELEASE" "$CUSTOM_VERSION" "$uid" "$gid" || {
+            tail -n 100 "$CURRENT_DIR/build-modules.log" >&2
+            die "companion module build or vermagic check failed"
+        }
 }
 
 build_local() {
@@ -556,6 +625,7 @@ build_local() {
             exit 1
         fi
     '
+    build_main_modules
     collect_local_artifacts
 }
 
@@ -571,8 +641,8 @@ sign_source_changes() {
         find "$CURRENT_DIR" -maxdepth 1 -type f -name '*_source.changes' -print0 |
             sort -z
     )
-    ((${#changes[@]} == 2)) ||
-        die "expected kernel and meta source changes files before signing"
+    ((${#changes[@]} == 3)) ||
+        die "expected kernel, main modules and meta source changes files before signing"
     for change in "${changes[@]}"; do
         debsign -k"$key" "$change"
     done
@@ -587,25 +657,34 @@ verify_source_roundtrip() {
         find "$CURRENT_DIR" -maxdepth 1 -type f -name '*.dsc' -print0 |
             sort -z
     )
-    ((${#dscs[@]} == 2)) || die "expected two source .dsc files"
+    ((${#dscs[@]} == 3)) || die "expected three source .dsc files"
 
     # Globs and arrays are intentionally evaluated inside the container.
     # shellcheck disable=SC2016
     docker_run bash -Eeuo pipefail -c '
         cd /workspace/.work/current
-        rm -rf -- roundtrip/kernel roundtrip/meta
         kernel_dsc=(linux_*.dsc)
+        modules_dsc=(linux-mst-hdr-main-modules_*.dsc)
         meta_dsc=(linux-mst-hdr-meta_*.dsc)
-        ((${#kernel_dsc[@]} == 1 && ${#meta_dsc[@]} == 1))
+        ((${#kernel_dsc[@]} == 1 && ${#modules_dsc[@]} == 1 && ${#meta_dsc[@]} == 1))
         if ! {
             dpkg-source -x "${kernel_dsc[0]}" roundtrip/kernel &&
+            dpkg-source -x "${modules_dsc[0]}" roundtrip/modules &&
             dpkg-source -x "${meta_dsc[0]}" roundtrip/meta
         } >roundtrip.log 2>&1; then
             tail -n 200 roundtrip.log >&2
             exit 1
         fi
-        test -f roundtrip/kernel/debian.master/changelog
-        test -f roundtrip/meta/debian/control
+        cmp source/debian.master/changelog roundtrip/kernel/debian.master/changelog
+        cmp source/debian.master/control.d/vars.generic roundtrip/kernel/debian.master/control.d/vars.generic
+        cmp modules/debian/control roundtrip/modules/debian/control
+        for file in modules/inputs/*-dkms_*.deb; do
+            cmp "$file" "roundtrip/$file"
+        done
+        cmp manifest.env roundtrip/meta/mst-hdr-build-manifest
+        cd roundtrip/kernel
+        export GIT_CEILING_DIRECTORIES=/workspace/.work/current/roundtrip
+        cat /workspace/patches/0*.patch | git apply --reverse --check
     '
 }
 
@@ -649,11 +728,13 @@ build_source() {
 
     load_manifest
     require_image
-    note "Building kernel and meta source packages"
+    note "Building kernel, main modules and meta source packages"
     docker_run bash -Eeuo pipefail -c '
         if ! {
             cd /workspace/.work/current/source &&
             dpkg-buildpackage -S -sd -us -uc &&
+            cd /workspace/.work/current/modules &&
+            dpkg-buildpackage -S -us -uc &&
             cd /workspace/.work/current/meta &&
             dpkg-buildpackage -S -us -uc
         } >/workspace/.work/current/build-source.log 2>&1; then
@@ -694,11 +775,6 @@ install_packages() {
     [[ -d "$directory" ]] || die "local build not found: $directory"
     secure_boot_is_disabled ||
         die "Secure Boot is enabled or indeterminate; disable it before installing this unsigned kernel"
-    need_command findmnt
-    if findmnt --raw --noheadings --types zfs 2>/dev/null | grep . >/dev/null ||
-        lsmod 2>/dev/null | grep '^zfs ' >/dev/null; then
-        die "ZFS is active; this custom ABI intentionally omits Canonical-signed ZFS modules"
-    fi
     base_release="${KERNEL_RELEASE%-generic}"
     packages=()
     for pattern in \
@@ -706,6 +782,8 @@ install_packages() {
         "linux-headers-${KERNEL_RELEASE}_*.deb" \
         "linux-image-unsigned-${KERNEL_RELEASE}_*.deb" \
         "linux-modules-${KERNEL_RELEASE}_*.deb" \
+        "linux-main-modules-zfs-unsigned-${KERNEL_RELEASE}_*.deb" \
+        "linux-main-modules-v4l2loopback-unsigned-${KERNEL_RELEASE}_*.deb" \
         "linux-mst-hdr_*.deb"; do
         package="$(find_one_package "$directory" "$pattern")"
         packages+=("$package")
@@ -794,7 +872,9 @@ remove_packages() {
     while IFS=$'\t' read -r package version status; do
         [[ "$status" != not-installed && "$version" =~ \+msthdr[0-9]+$ ]] || continue
         case "$package" in
-            linux-mst-hdr|linux-image-unsigned-*-999-generic|linux-modules-*-999-generic|linux-headers-*-999|linux-headers-*-999-generic)
+            linux-mst-hdr|linux-image-unsigned-*-999-generic|linux-modules-*-999-generic|\
+            linux-main-modules-zfs-unsigned-*-999-generic|linux-main-modules-v4l2loopback-unsigned-*-999-generic|\
+            linux-headers-*-999|linux-headers-*-999-generic)
                 installed+=("$package")
                 ;;
         esac

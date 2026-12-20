@@ -1,0 +1,56 @@
+Origin: backport, https://patchwork.freedesktop.org/series/173155/
+From: Xiao Lu <xiaolu.xie@intel.com>
+Subject: [PATCH 4/5] drm/i915/dp_mst: Allow negotiated deep color over MST
+
+Lift the fixed 24-bpp ceiling from Ubuntu 7.0. Use the already bounded
+pipe depth, not the raw display depth from Xiao Lu v6. Keep the existing
+DSC and link budget checks and the shared-link bandwidth retry path.
+
+---
+
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -2687,20 +2687,15 @@
+ 	limits->max_lane_count = intel_dp_max_lane_count(intel_dp);
+ 
+ 	limits->pipe.min_bpp = intel_dp_min_bpp(crtc_state->output_format);
+-	if (is_mst) {
+-		/*
+-		 * FIXME: If all the streams can't fit into the link with their
+-		 * current pipe_bpp we should reduce pipe_bpp across the board
+-		 * until things start to fit. Until then we limit to <= 8bpc
+-		 * since that's what was hardcoded for all MST streams
+-		 * previously. This hack should be removed once we have the
+-		 * proper retry logic in place.
+-		 */
+-		limits->pipe.max_bpp = min(crtc_state->pipe_bpp, 24);
+-	} else {
++	/*
++	 * compute_baseline_pipe_bpp() already accounts for platform, EDID
++	 * and requested max bpc. MST link limits and retries apply below.
++	 */
++	if (is_mst)
++		limits->pipe.max_bpp = crtc_state->pipe_bpp;
++	else
+ 		limits->pipe.max_bpp = intel_dp_max_bpp(intel_dp, crtc_state,
+ 							respect_downstream_limits);
+-	}
+ 
+ 	if (!dsc && intel_dp_in_hdr_mode(conn_state)) {
+ 		if (intel_dp_supports_dsc(intel_dp, connector, crtc_state) &&
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_mst.c b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_mst.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+@@ -663,10 +663,7 @@
+ 						      &limits))
+ 			return -EINVAL;
+ 
+-		/*
+-		 * FIXME: As bpc is hardcoded to 8, as mentioned above,
+-		 * WARN and ignore the debug flag force_dsc_bpc for now.
+-		 */
++		/* MST still does not support the force_dsc_bpc debug override. */
+ 		drm_WARN(display->drm, intel_dp->force_dsc_bpc,
+ 			 "Cannot Force BPC for MST\n");
+ 		/*

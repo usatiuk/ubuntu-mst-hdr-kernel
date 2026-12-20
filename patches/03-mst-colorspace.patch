@@ -1,0 +1,24 @@
+Origin: backport, https://patchwork.freedesktop.org/series/173155/
+From: Xiao Lu <xiaolu.xie@intel.com>
+Subject: [PATCH 3/5] drm/i915/dp_mst: Reuse the SST Colorspace property
+
+Use the property created at driver initialization, not a new property
+created after device registration. Adapted from Xiao Lu v6.
+
+---
+
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_mst.c b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_mst.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_mst.c
+@@ -1630,6 +1630,11 @@
+ 	if (connector->base.max_bpc_property)
+ 		drm_connector_attach_max_bpc_property(&connector->base, 6, 12);
+ 
++	connector->base.colorspace_property =
++		intel_dp->attached_connector->base.colorspace_property;
++	if (connector->base.colorspace_property)
++		drm_connector_attach_colorspace_property(&connector->base);
++
+ 	if (intel_dp_has_gamut_metadata_dip(&dp_to_dig_port(intel_dp)->base))
+ 		drm_connector_attach_hdr_output_metadata_property(&connector->base);
+ 
