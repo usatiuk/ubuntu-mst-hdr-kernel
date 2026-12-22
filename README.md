@@ -1,8 +1,12 @@
 # Ubuntu Intel MST HDR kernel
 
-Experimental Ubuntu 26.04 **amd64** kernel adding Intel HDR and VRR over
+Experimental Ubuntu 26.04 **amd64** kernel adding Intel HDR over
 DisplayPort MST, including 10-bit color where hardware and bandwidth allow.
 Installs alongside the stock Ubuntu kernel.
+
+**MST VRR:** `7.0.0-999.56+msthdr5` drops the experimental VRR patch after
+fullscreen flicker and failed page flips on dual MST displays. On `msthdr4`,
+use fixed refresh on both MST outputs. HDR can stay enabled.
 
 **Before installing:** this kernel is unsigned. Secure Boot must be disabled.
 Keep a stock kernel for rollback. Builds from `7.0.0-999.48+msthdr4` include

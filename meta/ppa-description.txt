@@ -1,12 +1,9 @@
-Experimental Ubuntu 26.04 (Resolute) generic kernels enabling HDR and VRR over Intel DisplayPort MST.
+Experimental Ubuntu 26.04 kernels enabling HDR and 10-bit color over Intel DisplayPort MST, including DSC support.
 
-The backport combines Gil Dekel's HDR-over-MST v3 series with Xiao Lu's v6 Colorspace, deep color and VRR changes. It enables HDR metadata, HDR fastsets and 10-bpc (30-bpp) MST input where supported by the monitor, platform and available link bandwidth/DSC. Color depth and VRR support are negotiated; they are not guaranteed for every monitor or MST topology.
+Based on Ubuntu's generic kernel. Includes ZFS and v4l2loopback modules. Installs alongside the stock kernel.
 
-Starting with 7.0.0-999.48+msthdr4 the kernel requires matching unsigned ZFS and v4l2loopback modules built with Ubuntu's linux-main-modules packaging. Earlier builds lack these modules. Booting from ZFS has not been tested.
+Unsigned — disable Secure Boot and keep a stock kernel for rollback.
 
-The custom ABI is 999 and installs alongside the stock Ubuntu kernel. Keep a stock kernel available for rollback. The kernel image is unsigned; Secure Boot must be disabled to boot it as supplied. These experimental kernels are not security-supported by Canonical.
+Install linux-mst-hdr to receive automatic kernel updates.
 
-Install the linux-mst-hdr meta-package to track this PPA's kernel updates.
-
-Source, patch provenance, build instructions and removal instructions:
-https://github.com/usatiuk/ubuntu-mst-hdr-kernel
+Source: https://github.com/usatiuk/ubuntu-mst-hdr-kernel

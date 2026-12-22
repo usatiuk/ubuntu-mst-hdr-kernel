@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-TOOL_VERSION="0.3.0"
+TOOL_VERSION="0.4.0"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORK_ROOT="${ROOT_DIR}/.work"
 SOURCE_CACHE_ROOT="${WORK_ROOT}/source-cache"
@@ -16,9 +16,8 @@ PATCH_FILES=(
     "${ROOT_DIR}/patches/02-mst-hdr.patch"
     "${ROOT_DIR}/patches/03-mst-colorspace.patch"
     "${ROOT_DIR}/patches/04-mst-bpc.patch"
-    "${ROOT_DIR}/patches/05-mst-vrr.patch"
 )
-PATCH_SHA256_EXPECTED="61603158ad3caaf61bb5ca19f71e7400a347b7e77333df8ff86342cb7ff44ea4"
+PATCH_SHA256_EXPECTED="a797c6f371dbbdac21d3d1edd21eb7dab4b5ec076fa76f4cad0a647b69e28101"
 BUILDER_IMAGE="${MST_HDR_BUILDER_IMAGE:-mst-hdr-kernel-builder:ubuntu-26.04-modules}"
 TARGET_SUITE="resolute"
 
@@ -80,9 +79,7 @@ verify_patch() {
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_display_types.h\n'
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp.c\n'
     expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp.h\n'
-    expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp_link_training.c\n'
-    expected_paths+=$'drivers/gpu/drm/i915/display/intel_dp_mst.c\n'
-    expected_paths+='drivers/gpu/drm/i915/display/intel_vrr.c'
+    expected_paths+='drivers/gpu/drm/i915/display/intel_dp_mst.c'
     actual_paths="$(
         sed -n -e 's#^+++ b/##p' -e 's#^--- a/##p' "${PATCH_FILES[@]}" |
             LC_ALL=C sort -u
@@ -223,6 +220,14 @@ load_manifest() {
     source "$MANIFEST"
 }
 
+load_build_manifest() {
+    load_manifest
+    verify_patch
+    # Do not rebuild an older prepared tree with the withdrawn VRR patch.
+    [[ "${PATCH_SHA256:-}" == "$PATCH_SHA256_EXPECTED" ]] ||
+        die "prepared patch series differs from this checkout; run prepare again"
+}
+
 write_manifest() {
     local prepared_at patch_hash
 
@@ -236,6 +241,7 @@ write_manifest() {
         printf 'PACKAGING_REVISION=%q\n' "$PACKAGING_REVISION"
         printf 'TARGET_SUITE=%q\n' "$TARGET_SUITE"
         printf 'PATCH_SHA256=%q\n' "$patch_hash"
+        printf 'MST_VRR_BACKPORT=disabled\n'
         printf 'PATCH_MESSAGE_ID=%q\n' "20260902051206.264215-1-xiaolu.xie@intel.com"
         printf 'COLORIMETRY_MESSAGE_ID=%q\n' "20260626214513.179943-2-gildekel@google.com"
         printf 'HDR_MESSAGE_ID=%q\n' "20260626214513.179943-3-gildekel@google.com"
@@ -356,8 +362,10 @@ populate_source_cache() {
                     "linux-main-modules=${TARGET_SOURCE_VERSION}"
                 # Fetch the exact source-only DKMS payloads named by Ubuntu,
                 # using authenticated APT indexes rather than build-time wget.
-                tar -xOf linux-main-modules_*.tar.xz linux-main-modules/debian/dkms-versions \
-                    >/tmp/dkms-versions
+                # The archive root varies (linux-main-modules or linux-lmm).
+                # Exclude nested copies under debian/ancillary/.
+                tar -xOf linux-main-modules_*.tar.xz --wildcards --anchored \
+                    --no-wildcards-match-slash "*/debian/dkms-versions" >/tmp/dkms-versions
                 zfs=$(sed -n "s/^zfs-linux \\([^ ]*\\) .*/\\1/p" /tmp/dkms-versions)
                 loop=$(sed -n "s/^v4l2loopback \\([^ ]*\\) .*/\\1/p" /tmp/dkms-versions)
                 apt-get -o APT::Sandbox::User=root download \
@@ -412,7 +420,7 @@ unpack_cached_source() {
 
 apply_backport() {
     verify_patch
-    note "Applying the complete MST HDR and VRR series without fuzz"
+    note "Applying the MST HDR series without fuzz (stock MST VRR policy)"
     # One input lets git check dependent hunks together before writing anything.
     # Do not let git discover the enclosing checkout and silently skip the paths.
     # shellcheck disable=SC2016
@@ -446,7 +454,7 @@ use_unsigned_module_dependencies() {
 prepare_source() {
     local mode="running"
     local explicit_version=""
-    local revision="4"
+    local revision="5"
     local refresh_source="false"
     local full_name email
 
@@ -517,7 +525,7 @@ prepare_source() {
                 --newversion "$CUSTOM_VERSION" \
                 --distribution "$TARGET_SUITE" \
                 --force-distribution \
-                "Backport Intel MST HDR, per-sink colorimetry, deep color and VRR (Gil Dekel v3 and Xiao Lu v6); use matching unsigned ZFS and v4l2loopback modules."
+                "Backport Intel MST HDR, per-sink colorimetry and deep color (Gil Dekel v3 and Xiao Lu v6). Drop experimental MST VRR after fullscreen page flip failures. Use matching unsigned ZFS and v4l2loopback modules."
             cp debian.master/changelog debian/changelog
 
             cd ../modules
@@ -598,7 +606,7 @@ build_main_modules() {
 build_local() {
     local use_fakeroot=true
 
-    load_manifest
+    load_build_manifest
     require_image
     if docker_is_rootless; then
         use_fakeroot=false
@@ -684,8 +692,8 @@ verify_source_roundtrip() {
         cmp manifest.env roundtrip/meta/mst-hdr-build-manifest
         cd roundtrip/kernel
         export GIT_CEILING_DIRECTORIES=/workspace/.work/current/roundtrip
-        cat /workspace/patches/0*.patch | git apply --reverse --check
-    '
+        cat "$@" | git apply --reverse --check
+    ' roundtrip "${PATCH_FILES[@]/#"$ROOT_DIR"/\/workspace}"
 }
 
 collect_source_artifacts() {
@@ -726,7 +734,7 @@ build_source() {
         shift
     done
 
-    load_manifest
+    load_build_manifest
     require_image
     note "Building kernel, main modules and meta source packages"
     docker_run bash -Eeuo pipefail -c '
@@ -847,7 +855,7 @@ verify_running() {
 
     log_matches="$(
         journalctl -k -b --no-pager 2>/dev/null |
-            grep -Ei 'i915.*(BUG|Oops|unresolved|atomic.*fail)|drm.*(BUG|Oops)' ||
+            grep -Ei 'i915.*(BUG|Oops|unresolved|atomic.*fail)|drm.*(BUG|Oops)|adding CRTC not allowed without modesets' ||
             true
     )"
     if [[ -n "$log_matches" ]]; then

@@ -1,6 +1,6 @@
 Origin: backport, https://patchwork.freedesktop.org/series/169209/
 From: Gil Dekel <gildekel@google.com>
-Subject: [PATCH 1/5] drm/i915/dp_mst: Probe colorimetry per downstream sink
+Subject: [PATCH 1/4] drm/i915/dp_mst: Probe colorimetry per downstream sink
 
 Adapt Gil Dekel v3 1/2 to Ubuntu's shared DPRX feature read. Leave SST
 and eDP probing alone and use the DP helper on the virtual AUX channel.

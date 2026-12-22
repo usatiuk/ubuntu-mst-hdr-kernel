@@ -1,14 +1,14 @@
-# Intel MST HDR and VRR backport
+# Intel MST HDR backport
 
-Target: Ubuntu 26.04 (Resolute) amd64 `generic`. On December 20, 2026 both
-[linux](https://launchpad.net/ubuntu/+source/linux/7.0.0-48.48) and
-[linux-main-modules](https://launchpad.net/ubuntu/+source/linux-main-modules/7.0.0-48.48)
-were at `7.0.0-48.48` in `resolute-updates`. Fresh APT indexes and Launchpad
+Target: Ubuntu 26.04 (Resolute) amd64 `generic`. On December 22, 2026 both
+[linux](https://launchpad.net/ubuntu/+source/linux/7.0.0-56.56) and
+[linux-main-modules](https://launchpad.net/ubuntu/+source/linux-main-modules/7.0.0-56.56)
+were at `7.0.0-56.56` in `resolute-updates`. Fresh APT indexes and Launchpad
 agreed. This is the stable Ubuntu kernel, not a mainline release candidate.
 
 ## Applied series
 
-All five patches are included in every build. The ordering matters: do not
+All four patches are included in every build. The ordering matters: do not
 stack the original mboxes on top of these adaptations.
 
 | Patch | Origin | Ubuntu adaptation |
@@ -17,24 +17,24 @@ stack the original mboxes on top of these adaptations.
 | [02: HDR](02-mst-hdr.patch) | Gil v3 2/2 | Share VSC and HDR metadata computation with SST. Write packets using the **physical** encoder on stream enable and fastset. Update MSA on fastset too. Only relax the color-packet comparisons for MST fastsets without PSR. |
 | [03: Colorspace](03-mst-colorspace.patch) | Xiao v6 | Attach the existing SST property, not a new property after device registration. Ubuntu already reuses `max bpc`. |
 | [04: Deep color](04-mst-bpc.patch) | Xiao v6 | Remove the fixed 24-bpp ceiling. Use the computed pipe depth rather than forcing 10 bpc or overriding a lower user limit. |
-| [05: VRR](05-mst-vrr.patch) | Xiao v6 | Detect timing-MSA-ignore and Adaptive-Sync packet support per sink, independently of DSC. Reuse `vrr_capable` and update it after reading EDID. Program the downstream sink on enable, disable and VRR fastset transitions. |
 
 Ubuntu's `drm_atomic_connector_check()` limits `max_bpc` by EDID (8 when
 unknown) and the user's request. `compute_baseline_pipe_bpp()` then limits
 `pipe_bpp` by the platform and supported pipe depths. DSC constraints,
 `max_link_bpp_x16`, timeslot allocation and shared-link retries still apply.
-HDR or VRR transitions that also change depth, link settings or compression
+HDR transitions that also change depth, link settings or compression
 may require a full modeset.
 
-VRR uses the public `drm_dp_dpcd_readb()` and `drm_dp_dpcd_writeb()` helpers
-on the port's remote AUX. Both transfers must return exactly one byte. The
-read-modify-write preserves unrelated bits in `DP_DOWNSPREAD_CTRL`; no DRM
-core exports are added. Shared-link training does not copy the first stream's
-VRR state onto the branch. Enabling VRR still requires platform support, a
-valid monitor refresh range and a compatible mode. This Ubuntu kernel disables
-VRR for joined pipes. Mode validation may reject high clocks on a limited
-link before trying DSC. A successful build does not prove that the Dell hub
-can sustain 4K120, 10 bpc, HDR, DSC and VRR together.
+## Why MST VRR is disabled
+
+On `msthdr4`, fullscreen transitions with VRR enabled on one of two MST
+displays coincided with DRM warnings (`requested 0x1, affected 0x3`) and
+Mutter page flip failures (`EBUSY`). Fixed refresh on both displays stopped
+the reported problem with HDR still enabled. The exact cause is unconfirmed.
+
+`msthdr5` leaves Ubuntu's MST VRR restriction and link training intact.
+The [previous VRR patch](disabled/05-mst-vrr.patch) is archived for debugging,
+not part of the series. This does not disable stock VRR on non-MST outputs.
 
 ## Provenance and integrity
 
@@ -50,18 +50,32 @@ when joined with one blank line.
   [original mbox](https://patchwork.freedesktop.org/api/1.0/series/173155/revisions/6/mbox/).
 
 `mst-hdr-kernel` pins the SHA-256 of the concatenated series in order and
-checks both sides of the diffs against a seven-file Intel display allowlist.
+checks both sides of the diffs against a five-file Intel display allowlist.
 It applies the series in one `git apply` operation without fuzz and checks
 that it can be reversed. The build manifest records the series digest and
 all three upstream message IDs. To reproduce the digest from the repo root:
 
 ```bash
 cat patches/0*.patch | sha256sum
-# 61603158ad3caaf61bb5ca19f71e7400a347b7e77333df8ff86342cb7ff44ea4
+# a797c6f371dbbdac21d3d1edd21eb7dab4b5ec076fa76f4cad0a647b69e28101
 ```
 
 See [building and hardware validation](../docs/building.md) for the Docker
 workflow, companion packages and on-device checks.
+
+## Validation: `7.0.0-999.56+msthdr5`
+
+On December 22, 2026 all three unsigned source packages built and unpacked
+in rootless Docker. All 13 workflow tests, ShellCheck and the four kernel
+patch checks passed. Applying the series to a second extraction of Ubuntu
+`7.0.0-56.56` reproduced the display sources. Reversing it restored the
+original files. `intel_vrr.c` and `intel_dp_link_training.c` match Ubuntu
+byte for byte.
+
+The re-extracted upload compiled the i915 and Xe versions of `intel_display`,
+`intel_dp`, `intel_dp_mst`, `intel_dp_link_training` and `intel_vrr` with the
+Ubuntu amd64 generic configuration. The meta-package built with the expected
+version pins. This was not a full kernel, DKMS or hardware test.
 
 ## Validation: `7.0.0-999.48+msthdr4`
 
@@ -76,4 +90,5 @@ release and their extended symbol CRCs matched the build symbol tables.
 Ethernet PHY driver; a direct comparison of all 15 extended symbol entries
 in that module against `Module.symvers` found no mismatches. An APT simulation
 resolved the seven custom packages alongside `linux-generic` with no removals.
-No boot, display, camera or ZFS pool tests were performed.
+The subsequent `msthdr4` boot and display regression is described above.
+Camera and ZFS pool operation were not tested.

@@ -1,6 +1,6 @@
 Origin: backport, https://patchwork.freedesktop.org/series/173155/
 From: Xiao Lu <xiaolu.xie@intel.com>
-Subject: [PATCH 3/5] drm/i915/dp_mst: Reuse the SST Colorspace property
+Subject: [PATCH 3/4] drm/i915/dp_mst: Reuse the SST Colorspace property
 
 Use the property created at driver initialization, not a new property
 created after device registration. Adapted from Xiao Lu v6.

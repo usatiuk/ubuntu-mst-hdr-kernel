@@ -1,6 +1,6 @@
 Origin: backport, https://patchwork.freedesktop.org/series/173155/
 From: Xiao Lu <xiaolu.xie@intel.com>
-Subject: [PATCH 4/5] drm/i915/dp_mst: Allow negotiated deep color over MST
+Subject: [PATCH 4/4] drm/i915/dp_mst: Allow negotiated deep color over MST
 
 Lift the fixed 24-bpp ceiling from Ubuntu 7.0. Use the already bounded
 pipe depth, not the raw display depth from Xiao Lu v6. Keep the existing

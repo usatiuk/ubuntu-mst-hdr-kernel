@@ -6,16 +6,16 @@ and limitations.
 
 ## Versioning
 
-The target is Ubuntu 26.04 (Resolute), amd64 `generic`. As of December 20,
-2026, `--latest` resolves to Ubuntu `7.0.0-48.48`. With packaging revision 4:
+The target is Ubuntu 26.04 (Resolute), amd64 `generic`. As of December 22,
+2026, `--latest` resolves to Ubuntu `7.0.0-56.56`. With packaging revision 5:
 
 | Item | Version |
 | --- | --- |
-| Kernel and companion packages | `7.0.0-999.48+msthdr4` |
+| Kernel and companion packages | `7.0.0-999.56+msthdr5` |
 | Kernel release (`uname -r`) | `7.0.0-999-generic` |
-| `linux-mst-hdr` meta-package | `7.0.0.999.48+msthdr4` |
+| `linux-mst-hdr` meta-package | `7.0.0.999.56+msthdr5` |
 
-`999` is the custom ABI. `.48` tracks the Ubuntu upload and `+msthdr4`
+`999` is the custom ABI. `.56` tracks the Ubuntu upload and `+msthdr5`
 identifies this backport revision. Using a different ABI, rather than a new
 flavour such as `intelmsthdr`, preserves Ubuntu's generic configuration,
 annotations, build rules and module packaging. It also keeps the custom
@@ -45,8 +45,8 @@ change the packaging revision or invalidate one cache entry:
 
 ```bash
 ./mst-hdr-kernel prepare --running
-./mst-hdr-kernel prepare --source-version 7.0.0-48.48
-./mst-hdr-kernel prepare --latest --revision 5
+./mst-hdr-kernel prepare --source-version 7.0.0-56.56
+./mst-hdr-kernel prepare --latest --revision 6
 ./mst-hdr-kernel prepare --latest --refresh-source
 ```
 
@@ -60,8 +60,10 @@ substitute modules from another ABI or silently drop dependencies.
 The signed APT indexes authenticate the downloads. Checksums protect the
 versioned cache under `.work/source-cache/` on reuse. Preparation recreates
 `.work/current/` with `source/` (kernel), `modules/` (Ubuntu companion rules)
-and `meta/`. It verifies and applies **all five patches**, including VRR. A
-failed or already-applied series requires review, not a fuzzy apply.
+and `meta/`. It verifies and applies **four HDR patches**. The archived
+MST VRR patch is excluded. Re-run `prepare` after changing the patch series;
+both build commands reject a stale manifest. A failed or already-applied
+series requires review, not a fuzzy apply.
 
 ### Companion modules
 
@@ -105,12 +107,13 @@ verify the target initramfs and recovery path before attempting a boot.
 After boot, `./mst-hdr-kernel verify` checks the custom ABI, i915, Dell EDID
 and obvious DRM failures. For hardware acceptance:
 
-1. Check the Dell connector's `Colorspace`, `HDR_OUTPUT_METADATA`, `max bpc`
-   and `vrr_capable` properties. A property is not evidence of active use.
+1. Check the Dell connector's `Colorspace`, `HDR_OUTPUT_METADATA` and `max bpc`
+   properties. Neither MST display should advertise VRR on this baseline.
 2. Test 4K120 with both displays connected. Check actual pipe depth, DSC and
    link allocation, then request 8 bpc and verify the lower limit is honored.
-3. Toggle HDR and Adaptive Sync independently and together. Check refresh
-   variation under load and watch for link retraining, black screens or errors.
+3. Toggle HDR at fixed refresh. Enter and exit fullscreen in Firefox and a
+   video player. Watch both outputs for blinking and check the journal for
+   `adding CRTC not allowed without modesets` and `Page flip failed`.
 4. Exercise hotplug and suspend/resume. Verify each sink retains its own
    capabilities and the other display keeps its mode.
 5. Check `modinfo -F vermagic` for `zfs`, `spl` and `v4l2loopback` against
@@ -134,7 +137,7 @@ Docker. For a PPA upload, replace the unsigned `build-source` command with:
 After reviewing the signed files, upload all three source changes explicitly:
 
 ```bash
-cd dist/7.0.0-999.48+msthdr4/source
+cd dist/7.0.0-999.56+msthdr5/source
 dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA linux_*_source.changes
 dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA linux-mst-hdr-main-modules_*_source.changes
 dput ppa:YOUR_LAUNCHPAD_NAME/YOUR_PPA linux-mst-hdr-meta_*_source.changes

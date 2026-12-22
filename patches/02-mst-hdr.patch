@@ -1,6 +1,6 @@
 Origin: backport, https://patchwork.freedesktop.org/series/169209/
 From: Gil Dekel <gildekel@google.com>
-Subject: [PATCH 2/5] drm/i915/dp_mst: Send VSC and HDR metadata on MST streams
+Subject: [PATCH 2/4] drm/i915/dp_mst: Send VSC and HDR metadata on MST streams
 
 Adapt Gil Dekel v3 2/2. Use the physical encoder for packet writes,
 including fastsets, and keep the stream encoder for normal DDI updates.

@@ -25,20 +25,49 @@ class Workflows(unittest.TestCase):
             text=True, capture_output=True,
         )
 
-    def test_patch_series_rejects_missing_or_modified_vrr(self):
+    def test_patch_series_rejects_missing_or_modified_bpc(self):
         patches = self.root / "patches"
         shutil.copytree(TOOL.parent / "patches", patches)
         result = self.run_shell("verify_patch")
         self.assertEqual(result.returncode, 0, result.stderr)
-        vrr = patches / "05-mst-vrr.patch"
-        vrr.write_text(vrr.read_text().replace("DP_DOWNSPREAD_CTRL", "DP_UNKNOWN"))
+        bpc = patches / "04-mst-bpc.patch"
+        bpc.write_text(bpc.read_text().replace("pipe_bpp", "bad_bpp"))
         result = self.run_shell("verify_patch")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("checksum mismatch", result.stderr)
-        vrr.unlink()
+        bpc.unlink()
         result = self.run_shell("verify_patch")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing backport", result.stderr)
+
+    def test_hdr_only_series_and_manifest(self):
+        shutil.copytree(TOOL.parent / "patches", self.root / "patches")
+        result = self.run_shell('''
+            mkdir -p "$CURRENT_DIR"
+            UBUNTU_SOURCE_VERSION=7.0.0-56.56
+            PACKAGING_REVISION=5
+            derive_versions "$UBUNTU_SOURCE_VERSION" "$PACKAGING_REVISION"
+            write_manifest
+            load_build_manifest
+            [[ "$MST_VRR_BACKPORT" == disabled ]]
+            [[ "$CUSTOM_VERSION" == 7.0.0-999.56+msthdr5 ]]
+            printf '%s\\n' "${PATCH_FILES[@]##*/}"
+        ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "01-mst-colorimetry.patch", "02-mst-hdr.patch",
+            "03-mst-colorspace.patch", "04-mst-bpc.patch",
+        ])
+
+    def test_stale_vrr_tree_requires_prepare(self):
+        shutil.copytree(TOOL.parent / "patches", self.root / "patches")
+        self.prepare_install()
+        with (self.root / ".work/current/manifest.env").open("a") as manifest:
+            manifest.write("PATCH_SHA256=61603158ad3caaf61bb5ca19f71e7400a347b7e77333df8ff86342cb7ff44ea4\n")
+        for build in ("build_source", "build_local"):
+            result = self.run_shell("require_image() { exit 99; }\n" + build)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("run prepare again", result.stderr)
 
     def remove(self, packages, apt_exit=0):
         (self.root / "packages").write_text(packages)
@@ -162,6 +191,7 @@ v4l2loopback-dkms\t0.15.3-1ubuntu2\tinstalled
     def test_module_build_failure_stops_collection(self):
         self.prepare_install()
         result = self.run_shell('''
+            load_build_manifest() { load_manifest; }
             require_image() { :; }
             docker_is_rootless() { return 0; }
             docker_run() { :; }
@@ -206,6 +236,7 @@ touch "$TEST_ROOT/meta-built"
                     export PATH="$ROOT_DIR/bin:$PATH"
                     export TEST_ROOT="$ROOT_DIR"
                     export FAIL_STEP=''' + step + '''
+                    load_build_manifest() { load_manifest; }
                     require_image() { :; }
                     docker_is_rootless() { return 0; }
                     build_main_modules() { touch "$ROOT_DIR/modules-built"; }
